@@ -1588,7 +1588,7 @@ void geany_load_module(GeanyPlugin *plugin)
 
 	plugin->info->name = _("Markdown Preview (MuPDF)");
 	plugin->info->description = _("Live Markdown preview in the sidebar, rendered with MuPDF");
-	plugin->info->version = "0.4";
+	plugin->info->version = "0.41";
 	plugin->info->author = "sjukfan@gmail.com";
 
 	plugin->funcs->init = md_init;
