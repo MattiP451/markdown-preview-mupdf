@@ -21,7 +21,7 @@ esac
 cd "$(dirname "$0")"
 
 PKG=geany-plugin-mdpreview
-VERSION=${VERSION:-0.4}
+VERSION=${VERSION:-0.41}
 MAINTAINER=${MAINTAINER:-"Matti Palmström <sjukfan@gmail.com>"}
 HOMEPAGE=${HOMEPAGE:-https://github.com/MattiP451/markdown-preview-mupdf}
 MUPDF=${MUPDF:-../../mupdf}
