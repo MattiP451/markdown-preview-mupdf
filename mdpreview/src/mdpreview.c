@@ -25,6 +25,8 @@
 /* Fallbacks for the standalone build (no config.h) */
 #ifndef GETTEXT_PACKAGE
 # define GETTEXT_PACKAGE "geany-plugins"
+/* Do not re-point the shared geany-plugins catalog at an empty dir */
+# define MDP_NO_GETTEXT_INIT
 #endif
 #ifndef LOCALEDIR
 # define LOCALEDIR ""
@@ -40,6 +42,9 @@
 #endif
 #if !FZ_ENABLE_MD
 # error "MuPDF was built without Markdown support (FZ_ENABLE_MD=0)"
+#endif
+#if G_BYTE_ORDER == G_BIG_ENDIAN
+# error "Big-endian hosts are not supported: the BGRA pixmap only matches cairo's ARGB32 on little-endian"
 #endif
 
 #define PLUGIN_NAME     "mdpreview"
@@ -565,7 +570,8 @@ static gboolean on_editor_notify(GObject *obj, GeanyEditor *editor,
 {
 	if (nt->nmhdr.code == SCN_MODIFIED && nt->length > 0 &&
 		(nt->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) &&
-		editor->document == document_get_current())
+		editor->document == document_get_current() &&
+		is_markdown_doc(editor->document))
 	{
 		schedule_update(UPDATE_DELAY_MS);
 	}
@@ -773,7 +779,7 @@ static void update_selection(void)
  * of the code. Anything unclear keeps the newline, so the worst case is the
  * old behaviour. */
 #define WRAP_MARK_BASE  0xF0000   /* Unicode plane-15 private use area */
-#define WRAP_MARK_MAX   0x8000
+#define WRAP_MARK_MAX   0x10000
 
 typedef struct { fz_stext_char *ch; int c; } wrap_mark;
 
@@ -879,7 +885,7 @@ static gchar *selection_text(void)
 		{
 			wrap_mark m;
 			m.ch = line->last_char;
-			if (m.ch && m.ch->c > 32 && m.ch->c < WRAP_MARK_MAX - 16 &&
+			if (m.ch && m.ch->c > 32 && m.ch->c < WRAP_MARK_MAX - 2 &&
 			    is_soft_wrap(line, line->next, right, mono_right))
 			{
 				m.c = m.ch->c;
@@ -909,18 +915,23 @@ static gchar *selection_text(void)
 		while (*p)
 		{
 			gunichar u = g_utf8_get_char(p);
+			gboolean hangul;
 			p = g_utf8_next_char(p);
 			if (u >= WRAP_MARK_BASE && u < WRAP_MARK_BASE + WRAP_MARK_MAX)
 			{
 				u -= WRAP_MARK_BASE;
+				hangul = (u >= 0x1100 && u <= 0x11FF) || (u >= 0x3130 && u <= 0x318F) ||
+				         (u >= 0xA960 && u <= 0xA97F) || (u >= 0xAC00 && u <= 0xD7FF) ||
+				         (u >= 0xFFA0 && u <= 0xFFDC);
 				g_string_append_unichar(out, u);
 				if (*p == '\n')
 				{
 					p++;
-					/* no space after a hyphen or slash, or between CJK characters */
+					/* no space after a hyphen or slash, or between CJK characters
+					 * (but Hangul is space-separated, so it keeps the space) */
 					if (u != '-' && u != '/' && u != 0x2010 && u != 0x2011 && u != 0x2013 &&
-					    !(u >= 0x2E80 && u <= 0xD7AF) && !(u >= 0xF900 && u <= 0xFAFF) &&
-					    !(u >= 0xFF00 && u <= 0xFFEF))
+					    (hangul || (!(u >= 0x2E80 && u <= 0xD7AF) && !(u >= 0xF900 && u <= 0xFAFF) &&
+					    !(u >= 0xFF00 && u <= 0xFFEF))))
 						g_string_append_c(out, ' ');
 				}
 			}
@@ -1014,7 +1025,7 @@ static void open_local_file(const gchar *path, const gchar *anchor)
 			g_free(md.pending_anchor);
 			md.pending_anchor = NULL;
 		}
-		else if (doc && !is_markdown_doc(doc))
+		else if (!doc || !is_markdown_doc(doc))
 		{
 			g_free(md.pending_anchor);
 			md.pending_anchor = NULL;
@@ -1303,6 +1314,8 @@ static void load_config(void)
 	if (g_key_file_load_from_file(kf, md.conf_file, G_KEY_FILE_NONE, NULL))
 	{
 		md.position = utils_get_setting_integer(kf, PLUGIN_NAME, "position", POS_SIDEBAR);
+		if (md.position != POS_SIDEBAR && md.position != POS_MSGWIN)
+			md.position = POS_SIDEBAR;
 		md.font_size = g_key_file_get_double(kf, PLUGIN_NAME, "font_size", NULL);
 		if (md.font_size < 4 || md.font_size > 72)
 			md.font_size = 11.0;
@@ -1389,7 +1402,7 @@ static void on_edit_css_clicked(GtkButton *button, gpointer data)
 		g_free(dir);
 	}
 	document_open_file(md.css_file, FALSE, NULL, NULL);
-	gtk_dialog_response(GTK_DIALOG(gtk_widget_get_toplevel(GTK_WIDGET(button))), GTK_RESPONSE_CANCEL);
+	gtk_dialog_response(GTK_DIALOG(gtk_widget_get_toplevel(GTK_WIDGET(button))), GTK_RESPONSE_OK);
 }
 
 static void on_configure_response(GtkDialog *dialog, gint response, gpointer data)
@@ -1461,11 +1474,10 @@ static gboolean md_init(GeanyPlugin *plugin, gpointer data)
 {
 	gchar *dir;
 	GtkWidget *viewport;
+	GtkAdjustment *focus_adj;
 
 	md.plugin = plugin;
 	md.shown_doc_id = -1;
-	md.quads = g_new(fz_quad, MAX_SEL_QUADS);
-	md.scroll_pos = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
 
 	md.ctx = fz_new_context(NULL, NULL, FZ_STORE_DEFAULT);
 	if (!md.ctx)
@@ -1473,6 +1485,8 @@ static gboolean md_init(GeanyPlugin *plugin, gpointer data)
 		g_warning("Markdown preview: cannot create MuPDF context");
 		return FALSE;
 	}
+	md.quads = g_new(fz_quad, MAX_SEL_QUADS);
+	md.scroll_pos = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
 	fz_set_warning_callback(md.ctx, on_fz_message, NULL);
 	fz_set_error_callback(md.ctx, on_fz_message, NULL);
 	fz_register_document_handlers(md.ctx);
@@ -1504,10 +1518,12 @@ static gboolean md_init(GeanyPlugin *plugin, gpointer data)
 	/* Giving the drawing area keyboard focus (a click) makes the scrolled
 	 * window scroll the focused widget into view, i.e. back to the top of
 	 * the document. Point its focus adjustments at throw-away ones. */
-	gtk_container_set_focus_vadjustment(GTK_CONTAINER(viewport),
-		gtk_adjustment_new(0, 0, 1, 1, 1, 1));
-	gtk_container_set_focus_hadjustment(GTK_CONTAINER(viewport),
-		gtk_adjustment_new(0, 0, 1, 1, 1, 1));
+	focus_adj = g_object_ref_sink(gtk_adjustment_new(0, 0, 1, 1, 1, 1));
+	gtk_container_set_focus_vadjustment(GTK_CONTAINER(viewport), focus_adj);
+	g_object_unref(focus_adj);
+	focus_adj = g_object_ref_sink(gtk_adjustment_new(0, 0, 1, 1, 1, 1));
+	gtk_container_set_focus_hadjustment(GTK_CONTAINER(viewport), focus_adj);
+	g_object_unref(focus_adj);
 	g_signal_connect(viewport, "size-allocate", G_CALLBACK(on_viewport_size_allocate), NULL);
 	g_signal_connect(vadj(), "changed", G_CALLBACK(on_vadj_changed), NULL);
 
@@ -1566,7 +1582,9 @@ static void md_cleanup(GeanyPlugin *plugin, gpointer data)
 G_MODULE_EXPORT
 void geany_load_module(GeanyPlugin *plugin)
 {
+#ifndef MDP_NO_GETTEXT_INIT
 	main_locale_init(LOCALEDIR, GETTEXT_PACKAGE);
+#endif
 
 	plugin->info->name = _("Markdown Preview (MuPDF)");
 	plugin->info->description = _("Live Markdown preview in the sidebar, rendered with MuPDF");
@@ -1581,5 +1599,6 @@ void geany_load_module(GeanyPlugin *plugin)
 	 * loaded even if the plugin is disabled. */
 	plugin_module_make_resident(plugin);
 
-	GEANY_PLUGIN_REGISTER(plugin, 225);
+	/* API 235: utils_get_real_path() is @since 1.32 (API 235). */
+	GEANY_PLUGIN_REGISTER(plugin, 235);
 }
